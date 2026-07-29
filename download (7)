@@ -1,0 +1,223 @@
+import asyncio
+import sys
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+
+from tests.unit.harness import build_harness
+
+from src.application.dto.lead_dto import (
+    CaptureLeadRequestDTO,
+    ListLeadsRequestDTO,
+    UpdateLeadStatusRequestDTO,
+)
+from src.application.use_cases.lead.lead_use_cases import (
+    CaptureLeadUseCase,
+    ListLeadsUseCase,
+    UpdateLeadStatusUseCase,
+)
+from src.domain.entities import (
+    Agent,
+    LeadSource,
+    LeadStatus,
+    ModelConfig,
+    SystemPromptConfig,
+    Tenant,
+    TenantStatus,
+    User,
+)
+from src.domain.exceptions import (
+    AuthorizationError,
+    EntityNotFoundError,
+    InvalidStateTransitionError,
+    InvariantViolationError,
+    TenantIsolationViolationError,
+)
+from src.domain.value_objects import (
+    AgentPersonality,
+    AgentTone,
+    BrandingConfig,
+    Email,
+    KnowledgeDomain,
+    ModelProvider,
+    UserRole,
+)
+
+
+def _run(coro):
+    return asyncio.run(coro)
+
+
+def _make_active_tenant():
+    t = Tenant.create("Apna Mestri", "apna-mestri", BrandingConfig("Apna Mestri", "#112233", "#ffffff"))
+    t.transition_to(TenantStatus.ACTIVE)
+    return t
+
+
+def _make_active_agent(tenant_id):
+    agent = Agent.create(
+        tenant_id, "Mestri AI", "mestri-ai",
+        AgentPersonality(name="Mestri AI", tones=(AgentTone.PROFESSIONAL,), persona_description="Helper"),
+        SystemPromptConfig(base_instructions="Help.", knowledge_domains=(KnowledgeDomain.CONSTRUCTION,)),
+        ModelConfig(provider=ModelProvider.CLAUDE, model_name="claude-sonnet-4-6"),
+    )
+    agent.activate()
+    return agent
+
+
+class TestCaptureLeadUseCase(unittest.TestCase):
+    def test_capture_new_lead(self):
+        h = build_harness()
+        tenant = _make_active_tenant()
+        _run(h.tenant_repo.save(tenant))
+        agent = _make_active_agent(tenant.id)
+        _run(h.agent_repo.save(agent))
+
+        uc = CaptureLeadUseCase(h.lead_repo, h.agent_repo, h.analytics_repo)
+        dto = _run(uc.execute(CaptureLeadRequestDTO(
+            tenant_id=tenant.id.value, agent_slug="mestri-ai", source=LeadSource.CHAT_WIDGET,
+            contact_phone="+919876543210", contact_name="Vaibhav",
+            qualification_data={"masons_needed": 5},
+        )))
+        self.assertEqual(dto.contact_phone, "+919876543210")
+        self.assertEqual(dto.status, LeadStatus.NEW)
+        self.assertEqual(dto.qualification_data["masons_needed"], 5)
+
+    def test_capture_requires_contact_info(self):
+        h = build_harness()
+        tenant = _make_active_tenant()
+        _run(h.tenant_repo.save(tenant))
+        agent = _make_active_agent(tenant.id)
+        _run(h.agent_repo.save(agent))
+
+        uc = CaptureLeadUseCase(h.lead_repo, h.agent_repo, h.analytics_repo)
+        with self.assertRaises(InvariantViolationError):
+            _run(uc.execute(CaptureLeadRequestDTO(
+                tenant_id=tenant.id.value, agent_slug="mestri-ai", source=LeadSource.CHAT_WIDGET,
+            )))
+
+    def test_duplicate_lead_merges_instead_of_creating_new(self):
+        h = build_harness()
+        tenant = _make_active_tenant()
+        _run(h.tenant_repo.save(tenant))
+        agent = _make_active_agent(tenant.id)
+        _run(h.agent_repo.save(agent))
+
+        uc = CaptureLeadUseCase(h.lead_repo, h.agent_repo, h.analytics_repo)
+        first = _run(uc.execute(CaptureLeadRequestDTO(
+            tenant_id=tenant.id.value, agent_slug="mestri-ai", source=LeadSource.CHAT_WIDGET,
+            contact_phone="+919876543210", qualification_data={"masons_needed": 5},
+        )))
+        second = _run(uc.execute(CaptureLeadRequestDTO(
+            tenant_id=tenant.id.value, agent_slug="mestri-ai", source=LeadSource.WHATSAPP,
+            contact_phone="+919876543210", qualification_data={"days_needed": 3},
+        )))
+        self.assertEqual(first.id, second.id)  # same lead, merged
+        self.assertEqual(second.qualification_data["masons_needed"], 5)
+        self.assertEqual(second.qualification_data["days_needed"], 3)
+
+        all_leads = _run(h.lead_repo.list_by_tenant(tenant.id))
+        self.assertEqual(len(all_leads), 1)
+
+    def test_unknown_agent_slug_raises(self):
+        h = build_harness()
+        tenant = _make_active_tenant()
+        _run(h.tenant_repo.save(tenant))
+        uc = CaptureLeadUseCase(h.lead_repo, h.agent_repo, h.analytics_repo)
+        with self.assertRaises(EntityNotFoundError):
+            _run(uc.execute(CaptureLeadRequestDTO(
+                tenant_id=tenant.id.value, agent_slug="nonexistent", source=LeadSource.CHAT_WIDGET,
+                contact_phone="+919876543210",
+            )))
+
+
+class TestUpdateLeadStatusUseCase(unittest.TestCase):
+    def _setup(self, h):
+        tenant = _make_active_tenant()
+        _run(h.tenant_repo.save(tenant))
+        agent = _make_active_agent(tenant.id)
+        _run(h.agent_repo.save(agent))
+        hashed = h.password_hasher.hash("Pass123!")
+        admin = User.create(Email("admin@apnamestri.com"), "Admin", UserRole.TENANT_ADMIN, hashed, tenant.id)
+        _run(h.user_repo.save(admin))
+        viewer = User.create(Email("viewer@apnamestri.com"), "Viewer", UserRole.TENANT_VIEWER, hashed, tenant.id)
+        _run(h.user_repo.save(viewer))
+
+        capture_uc = CaptureLeadUseCase(h.lead_repo, h.agent_repo, h.analytics_repo)
+        lead_dto = _run(capture_uc.execute(CaptureLeadRequestDTO(
+            tenant_id=tenant.id.value, agent_slug="mestri-ai", source=LeadSource.CHAT_WIDGET,
+            contact_phone="+919876543210",
+        )))
+        return tenant, agent, admin, viewer, lead_dto
+
+    def test_admin_can_progress_lead_status(self):
+        h = build_harness()
+        tenant, agent, admin, viewer, lead_dto = self._setup(h)
+        uc = UpdateLeadStatusUseCase(h.lead_repo, h.analytics_repo)
+        updated = _run(uc.execute(
+            UpdateLeadStatusRequestDTO(tenant_id=tenant.id.value, lead_id=lead_dto.id, new_status=LeadStatus.QUALIFYING),
+            acting_user=admin,
+        ))
+        self.assertEqual(updated.status, LeadStatus.QUALIFYING)
+
+    def test_viewer_cannot_update_lead_status(self):
+        h = build_harness()
+        tenant, agent, admin, viewer, lead_dto = self._setup(h)
+        uc = UpdateLeadStatusUseCase(h.lead_repo, h.analytics_repo)
+        with self.assertRaises(AuthorizationError):
+            _run(uc.execute(
+                UpdateLeadStatusRequestDTO(tenant_id=tenant.id.value, lead_id=lead_dto.id, new_status=LeadStatus.QUALIFYING),
+                acting_user=viewer,
+            ))
+
+    def test_invalid_transition_rejected(self):
+        h = build_harness()
+        tenant, agent, admin, viewer, lead_dto = self._setup(h)
+        uc = UpdateLeadStatusUseCase(h.lead_repo, h.analytics_repo)
+        with self.assertRaises(InvalidStateTransitionError):
+            _run(uc.execute(
+                UpdateLeadStatusRequestDTO(tenant_id=tenant.id.value, lead_id=lead_dto.id, new_status=LeadStatus.CONVERTED),
+                acting_user=admin,
+            ))
+
+    def test_cross_tenant_lead_access_blocked(self):
+        h = build_harness()
+        tenant, agent, admin, viewer, lead_dto = self._setup(h)
+        other_tenant = Tenant.create("Other Co", "other-co", BrandingConfig("Other", "#000000", "#ffffff"))
+        other_tenant.transition_to(TenantStatus.ACTIVE)
+        _run(h.tenant_repo.save(other_tenant))
+        hashed = h.password_hasher.hash("Pass123!")
+        other_admin = User.create(Email("admin@other.com"), "Other Admin", UserRole.TENANT_ADMIN, hashed, other_tenant.id)
+
+        uc = UpdateLeadStatusUseCase(h.lead_repo, h.analytics_repo)
+        with self.assertRaises(TenantIsolationViolationError):
+            _run(uc.execute(
+                UpdateLeadStatusRequestDTO(tenant_id=tenant.id.value, lead_id=lead_dto.id, new_status=LeadStatus.QUALIFYING),
+                acting_user=other_admin,
+            ))
+
+
+class TestListLeadsUseCase(unittest.TestCase):
+    def test_viewer_can_list_leads(self):
+        h = build_harness()
+        tenant = _make_active_tenant()
+        _run(h.tenant_repo.save(tenant))
+        agent = _make_active_agent(tenant.id)
+        _run(h.agent_repo.save(agent))
+        hashed = h.password_hasher.hash("Pass123!")
+        viewer = User.create(Email("viewer@apnamestri.com"), "Viewer", UserRole.TENANT_VIEWER, hashed, tenant.id)
+
+        capture_uc = CaptureLeadUseCase(h.lead_repo, h.agent_repo, h.analytics_repo)
+        _run(capture_uc.execute(CaptureLeadRequestDTO(
+            tenant_id=tenant.id.value, agent_slug="mestri-ai", source=LeadSource.CHAT_WIDGET,
+            contact_phone="+919876543210",
+        )))
+
+        uc = ListLeadsUseCase(h.lead_repo)
+        leads = _run(uc.execute(ListLeadsRequestDTO(tenant_id=tenant.id.value), acting_user=viewer))
+        self.assertEqual(len(leads), 1)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

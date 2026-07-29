@@ -1,0 +1,178 @@
+import asyncio, sys, unittest
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+
+from tests.unit.harness import build_harness
+from src.application.dto.support_dto import CreateSupportTicketRequestDTO, ListTicketsRequestDTO
+from src.application.use_cases.support.support_use_cases import (
+    HandleSupportChatUseCase, ListSupportTicketsUseCase, ResolveTicketUseCase,
+    _detect_escalation_needed, _classify_ticket,
+)
+from src.domain.entities import Tenant, TenantStatus
+from src.domain.entities.support_ticket import TicketCategory, TicketStatus
+from src.domain.value_objects import BrandingConfig, ModelProvider, TenantId
+from src.infrastructure.persistence.in_memory.support_ticket_repository import InMemorySupportTicketRepository
+from agents.apna_mestri.support.agent_config import build_support_agent
+
+
+def _run(coro): return asyncio.run(coro)
+
+def _make_tenant():
+    t = Tenant.create("Apna Mestri", "apna-mestri", BrandingConfig("AM", "#C0392B", "#F4D03F"))
+    t.transition_to(TenantStatus.ACTIVE)
+    return t
+
+def _build_support_uc(h, ticket_repo):
+    return HandleSupportChatUseCase(
+        ticket_repo=ticket_repo,
+        tenant_repo=h.tenant_repo, agent_repo=h.agent_repo,
+        conversation_repo=h.conversation_repo, analytics_repo=h.analytics_repo,
+        llm_factory=h.llm_factory, vector_store=h.vector_store,
+        cache=h.cache, id_generator=h.id_generator,
+        prompt_assembler=h.prompt_assembler, injection_guard=h.injection_guard,
+    )
+
+
+class TestEscalationDetection(unittest.TestCase):
+    def test_detects_human_request(self):
+        escalate, reason = _detect_escalation_needed("I want to speak to human agent")
+        self.assertTrue(escalate)
+
+    def test_detects_complaint_keyword(self):
+        escalate, _ = _detect_escalation_needed("I want to file a complaint")
+        self.assertTrue(escalate)
+
+    def test_normal_pricing_question_not_escalated(self):
+        escalate, _ = _detect_escalation_needed("What is the rate for mason?")
+        self.assertFalse(escalate)
+
+    def test_detects_legal_keyword(self):
+        escalate, _ = _detect_escalation_needed("I will take legal action")
+        self.assertTrue(escalate)
+
+
+class TestTicketClassification(unittest.TestCase):
+    def test_pricing_query_classified_correctly(self):
+        cat, pri = _classify_ticket("What is the price for electrician?")
+        self.assertEqual(cat, TicketCategory.PRICING)
+
+    def test_payment_classified_as_high_priority(self):
+        from src.domain.entities.support_ticket import TicketPriority
+        cat, pri = _classify_ticket("I need a refund for my payment")
+        self.assertEqual(cat, TicketCategory.PAYMENT)
+        self.assertEqual(pri, TicketPriority.HIGH)
+
+    def test_vendor_query_classified_correctly(self):
+        cat, _ = _classify_ticket("Can you recommend a cement vendor?")
+        self.assertEqual(cat, TicketCategory.VENDOR_QUERY)
+
+
+class TestHandleSupportChatUseCase(unittest.TestCase):
+    def test_creates_ticket_on_first_message(self):
+        h = build_harness()
+        tenant = _make_tenant()
+        _run(h.tenant_repo.save(tenant))
+        agent = build_support_agent(tenant.id)
+        agent.activate()
+        _run(h.agent_repo.save(agent))
+        h.llm_factory.scripted(ModelProvider.CLAUDE).queue_text_response(
+            "Mason day rates in Hyderabad range from ₹900 to ₹1100 per day."
+        )
+        ticket_repo = InMemorySupportTicketRepository()
+        uc = _build_support_uc(h, ticket_repo)
+
+        result = _run(uc.execute(CreateSupportTicketRequestDTO(
+            tenant_id=tenant.id.value, agent_slug="apna-mestri-support",
+            external_user_identifier="customer-001",
+            message="What is the rate for a mason?",
+        )))
+
+        self.assertIsNotNone(result.ticket_id)
+        self.assertIn("₹900", result.reply)
+        self.assertFalse(result.escalated)
+
+    def test_escalates_on_keyword(self):
+        h = build_harness()
+        tenant = _make_tenant()
+        _run(h.tenant_repo.save(tenant))
+        agent = build_support_agent(tenant.id)
+        agent.activate()
+        _run(h.agent_repo.save(agent))
+        h.llm_factory.scripted(ModelProvider.CLAUDE).queue_text_response(
+            "I understand. Let me connect you with our team immediately."
+        )
+        ticket_repo = InMemorySupportTicketRepository()
+        uc = _build_support_uc(h, ticket_repo)
+
+        result = _run(uc.execute(CreateSupportTicketRequestDTO(
+            tenant_id=tenant.id.value, agent_slug="apna-mestri-support",
+            external_user_identifier="angry-customer",
+            message="This is fraud! I want to speak to human agent now!",
+        )))
+
+        self.assertTrue(result.escalated)
+        self.assertIsNotNone(result.escalation_reason)
+        ticket = _run(ticket_repo.get_by_id(result.ticket_id, tenant.id))
+        self.assertEqual(ticket.status, TicketStatus.ESCALATED)
+
+    def test_ticket_transitions_to_in_progress_on_reply(self):
+        h = build_harness()
+        tenant = _make_tenant()
+        _run(h.tenant_repo.save(tenant))
+        agent = build_support_agent(tenant.id)
+        agent.activate()
+        _run(h.agent_repo.save(agent))
+        h.llm_factory.scripted(ModelProvider.CLAUDE).queue_text_response("We cover Gachibowli and Madhapur.")
+        ticket_repo = InMemorySupportTicketRepository()
+        uc = _build_support_uc(h, ticket_repo)
+
+        result = _run(uc.execute(CreateSupportTicketRequestDTO(
+            tenant_id=tenant.id.value, agent_slug="apna-mestri-support",
+            external_user_identifier="u1", message="Do you service Gachibowli?",
+        )))
+
+        ticket = _run(ticket_repo.get_by_id(result.ticket_id, tenant.id))
+        self.assertEqual(ticket.status, TicketStatus.IN_PROGRESS)
+
+
+class TestResolveTicketUseCase(unittest.TestCase):
+    def test_resolves_ticket(self):
+        h = build_harness()
+        tenant = _make_tenant()
+        _run(h.tenant_repo.save(tenant))
+        agent = build_support_agent(tenant.id)
+        agent.activate()
+        _run(h.agent_repo.save(agent))
+        h.llm_factory.scripted(ModelProvider.CLAUDE).queue_text_response("Let me help with your booking.")
+        ticket_repo = InMemorySupportTicketRepository()
+        uc = _build_support_uc(h, ticket_repo)
+
+        chat_result = _run(uc.execute(CreateSupportTicketRequestDTO(
+            tenant_id=tenant.id.value, agent_slug="apna-mestri-support",
+            external_user_identifier="u1", message="How do I book a plumber?",
+        )))
+
+        resolve_uc = ResolveTicketUseCase(ticket_repo)
+        resolved = _run(resolve_uc.execute(
+            tenant.id.value, chat_result.ticket_id, "Explained booking process via WhatsApp"
+        ))
+        self.assertEqual(resolved.status, "resolved")
+        self.assertEqual(resolved.resolution, "Explained booking process via WhatsApp")
+
+
+class TestSupportAgentConfig(unittest.TestCase):
+    def test_support_agent_builds_correctly(self):
+        agent = build_support_agent(TenantId.generate())
+        self.assertEqual(agent.slug, "apna-mestri-support")
+        self.assertEqual(agent.model_config_.temperature, 0.3)
+
+    def test_support_agent_has_correct_domains(self):
+        from src.domain.value_objects import KnowledgeDomain
+        agent = build_support_agent(TenantId.generate())
+        domains = set(agent.system_prompt_config.knowledge_domains)
+        self.assertIn(KnowledgeDomain.PRICING, domains)
+        self.assertIn(KnowledgeDomain.BOOKING_SCHEDULING, domains)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

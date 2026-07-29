@@ -1,0 +1,57 @@
+# Nothing in src/domain or src/application requires any of these to run -
+# they're pure stdlib (83+ tests pass with zero installs - see README.md).
+# Everything below is required to run the FastAPI presentation layer and
+# the real Postgres/Redis/Pinecone/LLM infrastructure adapters.
+
+# Testing
+pytest>=8.0
+pytest-asyncio>=0.23
+
+# Web framework
+fastapi>=0.115
+uvicorn[standard]>=0.30
+pydantic>=2.8
+
+# Database
+sqlalchemy[asyncio]>=2.0
+asyncpg>=0.29
+alembic>=1.13
+
+# Cache
+redis>=5.0
+
+# Vector store
+pinecone-client>=5.0
+
+# LLM SDKs
+anthropic>=0.40
+openai>=1.50
+google-generativeai>=0.8
+
+# Orchestration
+# Only required if using LangGraphChatOrchestrator (src/infrastructure/llm/
+# orchestration/graphs/chat_graph.py) instead of the default
+# ChatOrchestrationUseCase. Every node under orchestration/nodes/ is
+# plain async Python with no langgraph dependency and is tested without
+# it (see tests/unit/application/test_langgraph_chat_nodes.py, 8/8
+# passing) - only chat_graph.py's StateGraph wiring itself needs this
+# installed.
+langgraph>=0.2
+langchain-core>=0.3
+
+# Messaging adapters
+boto3>=1.35       # AWS SES (SesEmailSender)
+httpx>=0.27        # Meta WhatsApp Cloud API (MetaWhatsAppSender) - also a transitive FastAPI dep
+
+# Security
+# pyjwt and passlib are NOT required - HmacTokenService (stdlib HS256 JWT)
+# and Pbkdf2PasswordHasher (stdlib PBKDF2) in
+# src/infrastructure/fakes/system_adapters.py are genuine production
+# implementations already wired into the DI container. Uncomment below
+# only if you specifically want to swap to pyjwt/argon2 instead.
+# pyjwt>=2.9
+# passlib[bcrypt]>=1.7
+python-multipart>=0.0.9
+
+# Observability
+structlog>=24.0
