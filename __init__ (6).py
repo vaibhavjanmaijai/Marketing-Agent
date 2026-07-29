@@ -1,185 +1,41 @@
 """
-Identifier value objects.
+Pydantic v2 request/response schemas for POST /chat.
 
-Using dedicated, immutable types for IDs (rather than bare `str` or `UUID`)
-prevents an entire class of bugs where a UserId is accidentally passed where
-a TenantId was expected - the type checker catches it at the call site
-instead of it surfacing as a cross-tenant data leak at runtime.
+VERIFICATION NOTE: requires `pydantic>=2.8` and `fastapi`, not installable
+in this sandbox (no network access). Written against the documented
+Pydantic v2 API and reviewed by hand against the application-layer DTOs
+they wrap (src/application/dto/chat_dto.py) field-for-field; not executed.
 """
 from __future__ import annotations
 
-import re
-import uuid
-from dataclasses import dataclass
+from pydantic import BaseModel, Field
 
-from src.domain.exceptions import InvariantViolationError
-
-_UUID_RE = re.compile(
-    r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", re.IGNORECASE
-)
+from src.domain.value_objects import ConversationChannel
 
 
-def _validate_uuid(value: str, type_name: str) -> str:
-    if not isinstance(value, str) or not _UUID_RE.match(value):
-        raise InvariantViolationError(f"{type_name} must be a valid UUID string, got: {value!r}")
-    return value.lower()
-
-
-@dataclass(frozen=True, slots=True)
-class TenantId:
+class ChatRequestSchema(BaseModel):
     """
-    Uniquely identifies a tenant (a company using the platform).
-
-    This is the single most important identifier in the whole system -
-    it is the value every RLS policy filters on and every repository
-    method requires. Treat its presence as non-negotiable.
+    tenant_id is deliberately NOT a field here - it's resolved server-side
+    from the authenticated API key or JWT (see api_key_auth dependency),
+    never trusted from the request body. This is the schema-level
+    enforcement of the same rule ChatRequestDTO's docstring states at the
+    application layer: a client can never claim to be a different tenant.
     """
 
-    value: str
-
-    def __post_init__(self) -> None:
-        _validate_uuid(self.value, "TenantId")
-
-    @staticmethod
-    def generate() -> "TenantId":
-        return TenantId(str(uuid.uuid4()))
-
-    def __str__(self) -> str:
-        return self.value
+    agent_slug: str = Field(..., min_length=1, max_length=100, examples=["mestri-ai"])
+    external_user_identifier: str = Field(..., min_length=1, max_length=300)
+    message: str = Field(..., min_length=1, max_length=10_000)
+    channel: ConversationChannel = ConversationChannel.API
+    conversation_id: str | None = Field(default=None, description="Resume an existing conversation")
+    metadata: dict = Field(default_factory=dict)
 
 
-@dataclass(frozen=True, slots=True)
-class UserId:
-    value: str
-
-    def __post_init__(self) -> None:
-        _validate_uuid(self.value, "UserId")
-
-    @staticmethod
-    def generate() -> "UserId":
-        return UserId(str(uuid.uuid4()))
-
-    def __str__(self) -> str:
-        return self.value
-
-
-@dataclass(frozen=True, slots=True)
-class ConversationId:
-    value: str
-
-    def __post_init__(self) -> None:
-        _validate_uuid(self.value, "ConversationId")
-
-    @staticmethod
-    def generate() -> "ConversationId":
-        return ConversationId(str(uuid.uuid4()))
-
-    def __str__(self) -> str:
-        return self.value
-
-
-@dataclass(frozen=True, slots=True)
-class AgentId:
-    """Identifies a configured AI agent (e.g. the Apna Mestri agent) within a tenant."""
-
-    value: str
-
-    def __post_init__(self) -> None:
-        _validate_uuid(self.value, "AgentId")
-
-    @staticmethod
-    def generate() -> "AgentId":
-        return AgentId(str(uuid.uuid4()))
-
-    def __str__(self) -> str:
-        return self.value
-
-
-@dataclass(frozen=True, slots=True)
-class LeadId:
-    value: str
-
-    def __post_init__(self) -> None:
-        _validate_uuid(self.value, "LeadId")
-
-    @staticmethod
-    def generate() -> "LeadId":
-        return LeadId(str(uuid.uuid4()))
-
-    def __str__(self) -> str:
-        return self.value
-
-
-@dataclass(frozen=True, slots=True)
-class DocumentId:
-    value: str
-
-    def __post_init__(self) -> None:
-        _validate_uuid(self.value, "DocumentId")
-
-    @staticmethod
-    def generate() -> "DocumentId":
-        return DocumentId(str(uuid.uuid4()))
-
-    def __str__(self) -> str:
-        return self.value
-
-
-@dataclass(frozen=True, slots=True)
-class WorkerId:
-    value: str
-
-    def __post_init__(self) -> None:
-        _validate_uuid(self.value, "WorkerId")
-
-    @staticmethod
-    def generate() -> "WorkerId":
-        return WorkerId(str(uuid.uuid4()))
-
-    def __str__(self) -> str:
-        return self.value
-
-
-@dataclass(frozen=True, slots=True)
-class VendorId:
-    value: str
-
-    def __post_init__(self) -> None:
-        _validate_uuid(self.value, "VendorId")
-
-    @staticmethod
-    def generate() -> "VendorId":
-        return VendorId(str(uuid.uuid4()))
-
-    def __str__(self) -> str:
-        return self.value
-
-
-@dataclass(frozen=True, slots=True)
-class ContentPieceId:
-    value: str
-
-    def __post_init__(self) -> None:
-        _validate_uuid(self.value, "ContentPieceId")
-
-    @staticmethod
-    def generate() -> "ContentPieceId":
-        return ContentPieceId(str(uuid.uuid4()))
-
-    def __str__(self) -> str:
-        return self.value
-
-
-@dataclass(frozen=True, slots=True)
-class BookingId:
-    value: str
-
-    def __post_init__(self) -> None:
-        _validate_uuid(self.value, "BookingId")
-
-    @staticmethod
-    def generate() -> "BookingId":
-        return BookingId(str(uuid.uuid4()))
-
-    def __str__(self) -> str:
-        return self.value
+class ChatResponseSchema(BaseModel):
+    conversation_id: str
+    message_id: str
+    reply: str
+    model_used: str
+    used_fallback_model: bool
+    escalated: bool
+    tool_calls_made: list[str] = Field(default_factory=list)
+    retrieved_context_used: bool = False

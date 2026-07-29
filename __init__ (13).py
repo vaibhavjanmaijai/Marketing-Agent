@@ -1,86 +1,43 @@
 from __future__ import annotations
 
-from abc import ABC, abstractmethod
-from dataclasses import dataclass
+import uuid
 
-from src.application.interfaces import ToolDefinition
-from src.domain.value_objects import AgentId, TenantId
+from sqlalchemy import JSON, String
+from sqlalchemy.orm import Mapped, mapped_column
 
-
-@dataclass(frozen=True, slots=True)
-class ToolExecutionContext:
-    """Everything a tool needs to know about the call site, without the
-    tool itself needing access to the whole DI container."""
-
-    tenant_id: TenantId
-    agent_id: AgentId
-    external_user_identifier: str
-    conversation_id: str
+from src.infrastructure.persistence.postgres.models.base import (
+    Base,
+    TimestampMixin,
+    UUIDPrimaryKeyMixin,
+)
 
 
-@dataclass(frozen=True, slots=True)
-class ToolExecutionResult:
-    success: bool
-    result_content: str  # Fed back to the LLM as the tool result message
-    error: str | None = None
-    side_effect_summary: dict | None = None  # For analytics/audit, not sent to the LLM
-
-
-class AgentTool(ABC):
+class TenantModel(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     """
-    Base class for every tool an agent can call mid-conversation (e.g.
-    create_lead, search_knowledge_base, save_memory, escalate_to_human).
-    Each tool wraps exactly one application use case - tools never embed
-    business logic themselves, they translate LLM-supplied arguments into
-    a use case call and the use case's result back into a string the LLM
-    can read.
+    The one table NOT scoped by tenant_id (it defines tenants). No RLS
+    policy is needed here in the sense of filtering by tenant - but it
+    still has RLS enabled with a super-admin-only policy in the migration,
+    so a misconfigured connection role can't read across all tenants by
+    accident.
     """
 
-    @property
-    @abstractmethod
-    def definition(self) -> ToolDefinition: ...
+    __tablename__ = "tenants"
 
-    @abstractmethod
-    async def execute(self, context: ToolExecutionContext, tool_input: dict) -> ToolExecutionResult: ...
+    name: Mapped[str] = mapped_column(String(200), nullable=False)
+    slug: Mapped[str] = mapped_column(String(100), nullable=False, unique=True, index=True)
+    status: Mapped[str] = mapped_column(String(20), nullable=False, default="trial")
+    billing_plan: Mapped[str] = mapped_column(String(20), nullable=False, default="trial")
+    trial_ends_at: Mapped[uuid.UUID | None] = mapped_column(nullable=True)
 
+    # Branding fields flattened rather than a JSON blob for the parts an
+    # admin dashboard might want to query/filter on; free-form extras go
+    # in branding_extra.
+    branding_display_name: Mapped[str] = mapped_column(String(200), nullable=False)
+    branding_primary_color: Mapped[str] = mapped_column(String(7), nullable=False)
+    branding_secondary_color: Mapped[str] = mapped_column(String(7), nullable=False)
+    branding_logo_url: Mapped[str | None] = mapped_column(String(500), nullable=True)
+    branding_favicon_url: Mapped[str | None] = mapped_column(String(500), nullable=True)
+    branding_widget_greeting: Mapped[str] = mapped_column(String(500), nullable=False)
+    branding_font_family: Mapped[str] = mapped_column(String(200), nullable=False)
 
-class ToolRegistry:
-    """
-    Holds the set of tools available to an agent and dispatches tool calls
-    by name. An agent's available tool set can be filtered (e.g. a
-    ChooseAgain agent should never have access to Apna Mestri's
-    "collect_quotation" tool) - that filtering happens where the registry
-    is constructed per-agent in the composition root, not here.
-    """
-
-    def __init__(self, tools: list[AgentTool]) -> None:
-        self._tools: dict[str, AgentTool] = {t.definition.name: t for t in tools}
-
-    def definitions(self) -> tuple[ToolDefinition, ...]:
-        return tuple(t.definition for t in self._tools.values())
-
-    def has_tool(self, name: str) -> bool:
-        return name in self._tools
-
-    async def execute(
-        self, tool_name: str, context: ToolExecutionContext, tool_input: dict
-    ) -> ToolExecutionResult:
-        tool = self._tools.get(tool_name)
-        if tool is None:
-            return ToolExecutionResult(
-                success=False,
-                result_content=f"Tool '{tool_name}' is not available.",
-                error="unknown_tool",
-            )
-        try:
-            return await tool.execute(context, tool_input)
-        except Exception as exc:  # noqa: BLE001 - deliberately broad: a tool
-            # failure must never crash the chat turn or take down the whole
-            # conversation; it's surfaced to the LLM as a tool error message
-            # instead, so the agent can recover gracefully (e.g. apologize
-            # and offer to escalate) rather than the user seeing a 500.
-            return ToolExecutionResult(
-                success=False,
-                result_content=f"Tool '{tool_name}' failed to execute.",
-                error=str(exc),
-            )
+    metadata_json: Mapped[dict] = mapped_column(JSON, nullable=False, default=dict)

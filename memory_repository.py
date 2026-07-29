@@ -1,36 +1,43 @@
 from __future__ import annotations
 
-from abc import ABC, abstractmethod
+import asyncio
 
-from src.domain.entities import User
-from src.domain.value_objects import Email, TenantId, UserId
+from src.domain.entities import Agent, AgentStatus
+from src.domain.repositories import AgentRepository
+from src.domain.value_objects import AgentId, TenantId
 
 
-class UserRepository(ABC):
-    """
-    Every read/write below that isn't explicitly platform-level (super
-    admin lookup) takes tenant_id and the implementation MUST include it
-    in the WHERE clause - this is the repository-level half of tenant
-    isolation; RLS at the Postgres layer is the backstop, this is the
-    primary guard.
-    """
+class InMemoryAgentRepository(AgentRepository):
 
-    @abstractmethod
-    async def save(self, user: User) -> None: ...
+    def __init__(self) -> None:
+        self._by_id: dict[str, Agent] = {}
+        self._lock = asyncio.Lock()
 
-    @abstractmethod
-    async def get_by_id(self, user_id: UserId, tenant_id: TenantId | None) -> User | None: ...
+    async def save(self, agent: Agent) -> None:
+        async with self._lock:
+            self._by_id[agent.id.value] = agent
 
-    @abstractmethod
-    async def get_by_email(self, email: Email, tenant_id: TenantId | None) -> User | None: ...
+    async def get_by_id(self, agent_id: AgentId, tenant_id: TenantId) -> Agent | None:
+        agent = self._by_id.get(agent_id.value)
+        if agent is None or agent.tenant_id != tenant_id:
+            return None
+        return agent
 
-    @abstractmethod
-    async def get_super_admin_by_email(self, email: Email) -> User | None: ...
+    async def get_by_slug(self, slug: str, tenant_id: TenantId) -> Agent | None:
+        for agent in self._by_id.values():
+            if agent.slug == slug and agent.tenant_id == tenant_id:
+                return agent
+        return None
 
-    @abstractmethod
-    async def list_by_tenant(
-        self, tenant_id: TenantId, limit: int = 100, offset: int = 0
-    ) -> list[User]: ...
+    async def list_by_tenant(self, tenant_id: TenantId) -> list[Agent]:
+        return sorted(
+            (a for a in self._by_id.values() if a.tenant_id == tenant_id),
+            key=lambda a: a.created_at,
+        )
 
-    @abstractmethod
-    async def email_exists(self, email: Email, tenant_id: TenantId | None) -> bool: ...
+    async def count_active_by_tenant(self, tenant_id: TenantId) -> int:
+        return sum(
+            1
+            for a in self._by_id.values()
+            if a.tenant_id == tenant_id and a.status == AgentStatus.ACTIVE
+        )
